@@ -1,0 +1,62 @@
+{
+  "collection_status": "partial",
+  "generated_at": "2026-12-19T12:17:45+00:00",
+  "github": {
+    "current_clone_window": {
+      "clones": null,
+      "end": null,
+      "start": null,
+      "unique_cloners": null
+    },
+    "forks": null,
+    "release_asset_downloads": null,
+    "repository": "power-of-spells/basilisk",
+    "tracked_clone_coverage": {
+      "end": null,
+      "start": null
+    },
+    "tracked_clones": null
+  },
+  "pypi": {
+    "counting_policy": "distribution_files_or_unknown_filename",
+    "coverage": {
+      "end": "2026-12-18",
+      "start": "2025-08-27"
+    },
+    "downloads_excluding_known_mirrors": 114373,
+    "package": "bsk",
+    "pip_downloads": 48756,
+    "pip_uv_coverage": {
+      "end": "2026-12-18",
+      "observed_days": 478,
+      "start": "2025-08-27"
+    },
+    "pip_uv_downloads": 82419,
+    "uv_coverage": {
+      "end": "2026-12-18",
+      "start": "2025-08-27"
+    },
+    "uv_downloads": 33663,
+    "wheel_request_coverage": {
+      "end": "2026-12-18",
+      "observed_days": 478,
+      "start": "2025-08-27"
+    },
+    "wheel_requests": 94138
+  },
+  "schema_version": 4,
+  "sources": {
+    "github": {
+      "error": "A GitHub token with repository Administration read permission is required",
+      "last_attempt_at": "2026-12-19T12:17:45+00:00",
+      "last_success_at": null,
+      "status": "error"
+    },
+    "pypi": {
+      "error": null,
+      "last_attempt_at": "2026-12-19T12:17:45+00:00",
+      "last_success_at": "2026-12-19T12:17:45+00:00",
+      "status": "ok"
+    }
+  }
+}
