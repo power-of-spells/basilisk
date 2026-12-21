@@ -5,10 +5,10 @@ name: Retry hosted runner acquisition
 # A sibling workflow can retry a completed run. Using pull_request also lets
 # us test this on a PR before the workflow exists on the default branch.
 on:
-  pull_request:
+  workflow_dispatch:
 
 concurrency:
-  group: retry-runner-acquisition-${{ github.event.pull_request.number }}
+  group: retry-runner-acquisition-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 permissions: {}

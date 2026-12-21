@@ -1,9 +1,6 @@
 name: Collect Usage Metrics
 
 on:
-  schedule:
-    # Run daily after the public PyPI datasets normally finish updating.
-    - cron: "17 6 * * *"
   workflow_dispatch:
 
 permissions:
