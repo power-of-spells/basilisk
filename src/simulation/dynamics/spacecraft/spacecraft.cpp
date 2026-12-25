@@ -29,6 +29,24 @@
 namespace {
 constexpr double unavailableEnergy = std::numeric_limits<double>::quiet_NaN();
 constexpr double initialDerivativeTimeStep = 1.0; // [s] Nominal step supplied to effectors during initialization.
+
+// Share the stage tick with gravity only for this evaluation. Reset and zero-duration
+// updates can already have an exact epoch when the integrator supplies no tick.
+struct ScopedStageTick
+{
+    ScopedStageTick(DynParamManager::InertialFrame& frame, std::optional<uint64_t> tick)
+        : epoch(frame.exactStageTimeNanos)
+        , previous(epoch)
+    {
+        if (tick) {
+            epoch = tick;
+        }
+    }
+    ~ScopedStageTick() { epoch = previous; }
+
+    std::optional<uint64_t>& epoch;
+    const std::optional<uint64_t> previous;
+};
 } // namespace
 
 /*! This is the constructor, setting variables to default values */
@@ -73,7 +91,12 @@ void Spacecraft::Reset(uint64_t CurrentSimNanos)
 
     this->timeBefore = epochSeconds(CurrentSimNanos);
     this->timeBeforeNanos = CurrentSimNanos;
+    this->dynManager.inertialFrame.scheduledEndNanos.reset();
+    this->dynManager.inertialFrame.initialMountFlow.reset();
+    this->initialVelocityChanged = false;
+    this->dynManager.externalPoseReaders.clear();
     this->gravField.Reset(CurrentSimNanos);
+    this->dynManager.inertialFrame.originReady = this->gravField.originReady;
     this->registerDynamics();
 
     this->updateAcceptedInertialState();
@@ -111,14 +134,13 @@ void Spacecraft::updateAcceptedInertialState()
             this->hubR_N->stateView(), this->hubV_N->stateView(), this->timeBeforeNanos);
     }
     this->refreshArticulatedEndpoints(this->timeBefore);
+    // Capture a pose published before the spacecraft, while the parent is at the same epoch.
+    this->dynManager.sampleExternalPoses();
 }
 
 void Spacecraft::updateSystemTime(double stageTime)
 {
-    auto tick = this->getFixedStageTick();
-    if (!tick) {
-        tick = this->dynManager.inertialFrame.exactStageTimeNanos;
-    }
+    const auto& tick = this->dynManager.inertialFrame.exactStageTimeNanos;
     const double nanos = tick ? static_cast<double>(*tick) : std::round(stageTime * SEC2NANO); // [ns]
     *this->sysTime << nanos, stageTime;
 }
@@ -131,6 +153,7 @@ void Spacecraft::prepareConstraintEndpoints(double time)
     }
     this->dynManager.inertialFrame.originReady = this->gravField.originReady;
     if (this->gravField.originReady) {
+        const ScopedStageTick stage(this->dynManager.inertialFrame, this->getFixedStageTick());
         this->updateSystemTime(time);
         this->gravField.updateInertialPosAndVel(this->hubR_N->stateView(), this->hubV_N->stateView());
         this->refreshArticulatedEndpoints(time);
@@ -245,6 +268,9 @@ void Spacecraft::UpdateState(uint64_t CurrentSimNanos)
     if (this->getIntegrationOwner()) {
         this->gravField.writeOutputMessages(CurrentSimNanos);
         // A synchronized secondary can also publish between integration steps.
+        if (this->dynManager.inertialFrame.initialMountFlow && this->dynManager.inertialFrame.originReady) {
+            this->resolveInitialMountFlow(false);
+        }
         this->writeAcceptedStateMessages();
     } else {
         this->integrateState(CurrentSimNanos);
@@ -303,6 +329,9 @@ void Spacecraft::linkInStates(DynParamManager& statesIn)
  for the simulation */
 void Spacecraft::registerDynamics()
 {
+    // The tank can preview the initial nozzle commands before the first force evaluation.
+    const ScopedStageTick initial(this->dynManager.inertialFrame, this->timeBeforeNanos);
+
     // - Spacecraft initiates all of the spaceCraft mass properties
     Eigen::MatrixXd initM_SC(1, 1);
     Eigen::MatrixXd initMDot_SC(1, 1);
@@ -397,16 +426,53 @@ void Spacecraft::registerDynamics()
         (*dynIt)->linkInStates(this->dynManager);
     }
 
+    auto& frame = this->dynManager.inertialFrame;
+    if (!this->states.empty() && !this->dynManager.externalPoseReaders.empty()) {
+        // Sample the same inputs on both sides of the first match. This isolates the new
+        // nozzles even when a leak changes at the same tick or flow is shared with slosh.
+        auto& initialFlow = frame.initialMountFlow.emplace();
+        initialFlow.sampleRate = [this]() -> Eigen::Vector3d {
+            this->sumMassProps();
+            return *this->cPrime_B;
+        };
+        initialFlow.applyChange = [this](const Eigen::Vector3d& previousRate_B) {
+            this->sumMassProps();
+            if (this->transRefInMsg.isLinked() && this->transRefInMsg.isWritten()) {
+                return;
+            }
+            const Eigen::Vector3d rateChange_B = *this->cPrime_B - previousRate_B;
+            if (!rateChange_B.isZero(0.0)) {
+                // A diagnostic or a synchronized secondary can read this state before preIntegration.
+                const Eigen::MRPd sigma_BN(this->hubSigma->stateView().data());
+                const Eigen::Vector3d correction_N = sigma_BN.toRotationMatrix() * rateChange_B;
+                this->hubV_N->stateView() -= correction_N;
+                *this->inertialVelocityProperty -= correction_N;
+                this->initialVelocityChanged = true;
+            }
+        };
+    }
     this->updateAcceptedInertialState();
-
-    // Reset evaluates derivatives before the first synchronized update.
-    struct ClearInitialEpoch
-    {
-        std::optional<uint64_t>& epoch;
-        ~ClearInitialEpoch() { epoch.reset(); }
-    } clear{ this->dynManager.inertialFrame.exactStageTimeNanos };
-    this->dynManager.inertialFrame.exactStageTimeNanos = this->timeBeforeNanos;
+    if (frame.initialMountFlow && frame.originReady) {
+        this->resolveInitialMountFlow(true);
+    }
     this->refreshInitialDerivatives();
+}
+
+void Spacecraft::resolveInitialMountFlow(bool publishPoses)
+{
+    if (publishPoses) {
+        this->writeAcceptedStateMessages();
+    }
+    // Sample after all platforms have published, independent of their registration order.
+    this->dynManager.sampleExternalPoses();
+    if (!this->initialVelocityChanged) {
+        return;
+    }
+    // Refresh both ends of the velocity difference used for expelled momentum.
+    this->initialVelocityChanged = false;
+    this->refreshArticulatedEndpoints(this->timeBefore);
+    this->writeAcceptedStateMessages();
+    this->dynManager.sampleExternalPoses();
 }
 
 void Spacecraft::refreshInitialDerivatives()
@@ -484,6 +550,7 @@ bool Spacecraft::useHubOnlyFastPath() const
 void Spacecraft::equationsOfMotion(double integTimeSeconds, double timeStep)
 {
     this->stateEffectorDerivativesReady = false;
+    const ScopedStageTick stage(this->dynManager.inertialFrame, this->getFixedStageTick());
     this->updateSystemTime(integTimeSeconds);
     // A planet publisher may run after the spacecraft at reset or on the zero-duration initial tick.
     if (!this->gravField.ephemeridesReady()) {
@@ -692,13 +759,25 @@ void Spacecraft::prepareIntegrationInputs(uint64_t integrateToThisTimeNanos)
  */
 void Spacecraft::preIntegration(uint64_t integrateToThisTimeNanos)
 {
+    auto& end = this->dynManager.inertialFrame.scheduledEndNanos;
+    end.reset();
     this->timeStep = diffNanoToSec(integrateToThisTimeNanos, this->timeBeforeNanos); // - Find the time step in seconds
     // Complete the deferred publication at the accepted start tick. Mounted thrusters
     // need both the hub and the articulated poses before sampling the first interval.
-    if (!this->dynManager.inertialFrame.originReady && this->gravField.originReady &&
-        integrateToThisTimeNanos != this->timeBeforeNanos) {
+    const bool originAvailable = !this->dynManager.inertialFrame.originReady && this->gravField.originReady;
+    if (this->dynManager.inertialFrame.initialMountFlow && this->gravField.originReady) {
+        if (originAvailable) {
+            this->updateAcceptedInertialState();
+        }
+        this->resolveInitialMountFlow(originAvailable);
+    } else if (originAvailable && integrateToThisTimeNanos != this->timeBeforeNanos) {
         this->updateAcceptedInertialState();
         this->writeAcceptedStateMessages();
+    }
+    if (integrateToThisTimeNanos > this->timeBeforeNanos) {
+        end = integrateToThisTimeNanos;
+        // A publisher scheduled after the last spacecraft update may have supplied the start pose.
+        this->dynManager.sampleExternalPoses();
     }
     if (!this->pointMassTranslationalOnly && !this->useHubOnlyFastPath()) {
         // Sample current effector motion and mass flow at the start of the delta-v interval.
@@ -736,6 +815,10 @@ void Spacecraft::preIntegration(uint64_t integrateToThisTimeNanos)
  */
 void Spacecraft::postIntegration(uint64_t integrateToThisTimeNanos)
 {
+    this->dynManager.inertialFrame.scheduledEndNanos.reset();
+    if (integrateToThisTimeNanos != this->timeBeforeNanos) {
+        this->dynManager.inertialFrame.initialMountFlow.reset();
+    }
     this->timeBeforeNanos =
         integrateToThisTimeNanos; // - copy the current time into previous time for next integrate state call
     this->timeBefore = epochSeconds(integrateToThisTimeNanos);
